@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
-  addMember, canTakeDecks, channels, directory, DJ_GONE_MS, IDLE_MS, removeMember, rolesFor,
+  addMember, canTakeDecks, channels, ABANDONED_MAX_MS, directory, DJ_GONE_MS, removeMember, rolesFor,
   restoreChannels, setTrack, snapshotChannels, startChannel, sweepChannels, takeDecks, trust, untrust,
 } from "./channels";
 
@@ -213,28 +213,94 @@ describe("members and DJ presence", () => {
   });
 });
 
+const NONE = { ended: [], changed: [] };
+const TRACK = ["https://soundcloud.com/a/b", "B", null, "https://cf.sndcdn.com/x", null] as const;
+
 describe("sweepChannels", () => {
-  test("ends a channel whose DJ has been gone for 2 minutes", () => {
+  test("a paused room with its DJ present never times out", () => {
+    live();
+    expect(sweepChannels(NOW + ABANDONED_MAX_MS * 2)).toEqual(NONE);
+  });
+
+  test("a room whose DJ has been gone for 2 minutes is abandoned, not ended", () => {
     const channel = live();
+    channel.queue.push({ id: "q1", url: "u", title: null, artwork: null, addedBy: "Pat" });
     channel.activeDjGoneSince = NOW;
-    expect(sweepChannels(NOW + DJ_GONE_MS - 1)).toEqual([]);
-    expect(sweepChannels(NOW + DJ_GONE_MS)).toEqual([{ channel, reason: "dj-gone" }]);
+    expect(sweepChannels(NOW + DJ_GONE_MS - 1)).toEqual(NONE);
+    expect(sweepChannels(NOW + DJ_GONE_MS)).toEqual({ ended: [], changed: [channel] });
+    expect(directory()[0].roomName).toBe("friday bangers – continued");
+    expect(sweepChannels(NOW + ABANDONED_MAX_MS)).toEqual(NONE);
+    expect(sweepChannels(NOW + DJ_GONE_MS + ABANDONED_MAX_MS).ended).toEqual([{ channel, reason: "dj-gone" }]);
     expect(channels.size).toBe(0);
   });
 
-  test("ends a channel that played nothing for 10 minutes", () => {
+  test("an abandoned room with a dry queue ends once it is empty", () => {
     const channel = live();
-    expect(sweepChannels(NOW + IDLE_MS - 1)).toEqual([]);
-    expect(sweepChannels(NOW + IDLE_MS)).toEqual([{ channel, reason: "idle" }]);
+    addMember(channel, "c1", { name: "Guest", email: null, connectedAt: NOW });
+    channel.activeDjGoneSince = NOW;
+    sweepChannels(NOW + DJ_GONE_MS);
+    expect(sweepChannels(NOW + DJ_GONE_MS + 1)).toEqual(NONE);
+    removeMember(channel, "c1", NOW + DJ_GONE_MS + 2);
+    expect(sweepChannels(NOW + DJ_GONE_MS + 3).ended).toHaveLength(1);
+  });
+});
+
+describe("abandoned rooms", () => {
+  function abandoned() {
+    const channel = live({ roomName: "" });
+    setTrack(channel, ...TRACK, NOW);
+    channel.position = 42_000;
+    channel.isPlaying = false; // the DJ paused, then left
+    channel.queue.push({ id: "q1", url: "u", title: null, artwork: null, addedBy: "Pat" });
+    channel.activeDjGoneSince = NOW;
+    sweepChannels(NOW + DJ_GONE_MS);
+    return channel;
+  }
+  const LATER = NOW + DJ_GONE_MS + 60_000;
+
+  test("the first signed-in joiner gets the decks and the track resumes where it stopped", () => {
+    const channel = abandoned();
+    expect(addMember(channel, "g", { name: "Guest", email: null, connectedAt: LATER })).toBe(false);
+    expect(channel.isPlaying).toBe(false);
+    expect(addMember(channel, "b", { name: "Bob", email: "bob@example.com", connectedAt: LATER })).toBe(true);
+    expect(rolesFor(channel, "bob@example.com").isActiveDj).toBe(true);
+    expect(channel).toMatchObject({ isPlaying: true, position: 42_000, positionTimestamp: LATER });
+    expect(directory()[0]).toMatchObject({ roomName: "DJ Pat – continued", activeDjName: "Bob", djAway: false });
   });
 
-  test("playing keeps the channel alive", () => {
+  test("the decks pass on when the borrower leaves", () => {
+    const channel = abandoned();
+    addMember(channel, "b", { name: "Bob", email: "bob@example.com", connectedAt: LATER });
+    addMember(channel, "c", { name: "Cleo", email: "cleo@example.com", connectedAt: LATER + 1 });
+    expect(removeMember(channel, "b", LATER + 2)).toBe(true);
+    expect(channel.activeDjName).toBe("Cleo");
+    removeMember(channel, "c", LATER + 3);
+    expect(directory()[0].djAway).toBe(true);
+  });
+
+  test("the owner coming back takes the decks and the room its name", () => {
+    const channel = abandoned();
+    addMember(channel, "b", { name: "Bob", email: "bob@example.com", connectedAt: LATER });
+    expect(addMember(channel, "p", { name: "Pat", email: PAT.email, connectedAt: LATER + 1 })).toBe(true);
+    expect(channel.activeDjEmail).toBe("pat@example.com");
+    expect(channel.abandonedAt).toBeNull();
+    expect(directory()[0].roomName).toBeNull();
+  });
+
+  test("a trusted joiner makes the room live again", () => {
+    const channel = abandoned();
+    addMember(channel, "a", { name: "Anna", email: ANNA, connectedAt: LATER });
+    expect(channel.activeDjEmail).toBe(ANNA);
+    expect(channel.abandonedAt).toBeNull();
+  });
+
+  test("a listener already in the room gets the decks when it is abandoned", () => {
     const channel = live();
-    setTrack(channel, "https://soundcloud.com/a/b", "B", null, "https://cf.sndcdn.com/x", null, NOW);
-    expect(sweepChannels(NOW + IDLE_MS * 3)).toEqual([]);
-    channel.isPlaying = false;
-    expect(sweepChannels(NOW + IDLE_MS * 3 + IDLE_MS - 1)).toEqual([]);
-    expect(sweepChannels(NOW + IDLE_MS * 4)).toHaveLength(1);
+    addMember(channel, "b", { name: "Bob", email: "bob@example.com", connectedAt: NOW });
+    channel.activeDjGoneSince = NOW;
+    sweepChannels(NOW + DJ_GONE_MS);
+    expect(channel.activeDjName).toBe("Bob");
+    expect(channel.abandonedAt).toBe(NOW + DJ_GONE_MS);
   });
 });
 
@@ -274,11 +340,12 @@ describe("snapshot across a restart", () => {
     expect(restored.activeDjGoneSince).toBe(NOW + 5);
   });
 
-  test("a DJ who does not come back ends the restored room as usual", () => {
+  test("a DJ who does not come back leaves the restored room abandoned, then ended", () => {
     live();
     restoreChannels(JSON.parse(JSON.stringify(snapshotChannels(NOW))));
-    expect(sweepChannels(NOW + DJ_GONE_MS - 1)).toEqual([]);
-    expect(sweepChannels(NOW + DJ_GONE_MS).map((e) => e.reason)).toEqual(["dj-gone"]);
+    expect(sweepChannels(NOW + DJ_GONE_MS - 1)).toEqual(NONE);
+    expect(sweepChannels(NOW + DJ_GONE_MS).changed).toHaveLength(1);
+    expect(sweepChannels(NOW + DJ_GONE_MS + 1).ended.map((e) => e.reason)).toEqual(["dj-gone"]);
   });
 });
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { channels, DJ_GONE_MS, IDLE_MS } from "./channels";
+import { channels, DJ_GONE_MS } from "./channels";
 import { notifications } from "./notifications";
 import { flushDirectory, handleClose, handleMessage, handleOpen, runSweep, UPDATE_MESSAGE } from "./ws";
 
@@ -328,26 +328,49 @@ describe("ending channels", () => {
     expect(anna.sent).toEqual([{ type: "error", message: "Join a channel first" }]);
   });
 
-  test("channel ends 2 minutes after the DJ disconnects", async () => {
+  test("2 minutes after the DJ disconnects the room is abandoned and a listener gets the decks", async () => {
     const pat = await connect("pat", "Pat", user("pat@example.com", "Pat"));
     const id = await goLive(pat);
-    const anna = await connect("anna", "Anna");
+    const anna = await connect("anna", "Anna", user("anna@example.com", "Anna"));
     await send(anna, { type: "channel:join", channelId: id });
 
     handleClose("pat");
     expect(last(anna, "channel:update").channel.djAway).toBe(true);
 
     runSweep(Date.now() + DJ_GONE_MS - 5_000);
-    expect(channels.has(id)).toBe(true);
+    expect(last(anna, "channel:update").roles.isActiveDj).toBe(false);
     runSweep(Date.now() + DJ_GONE_MS + 1_000);
-    expect(last(anna, "channel:ended").reason).toBe("dj-gone");
+    const update = last(anna, "channel:update");
+    expect(update.roles.isActiveDj).toBe(true);
+    expect(update.channel.roomName).toEndWith(" – continued");
+
+    handleClose("anna"); // empty, nothing queued: gone on the next sweep
+    runSweep(Date.now() + DJ_GONE_MS + 2_000);
+    expect(channels.has(id)).toBe(false);
   });
 
-  test("silent channels end after 10 minutes", async () => {
+  test("joining an abandoned room hands over the decks and resumes its track", async () => {
     const pat = await connect("pat", "Pat", user("pat@example.com", "Pat"));
     const id = await goLive(pat);
-    runSweep(Date.now() + IDLE_MS + 1_000);
-    expect(last(pat, "channel:ended")).toEqual({ type: "channel:ended", channelId: id, reason: "idle" });
+    const ch = channels.get(id)!;
+    ch.trackUrl = "https://soundcloud.com/a/b";
+    ch.position = 42_000;
+    ch.queue.push({ id: "q1", url: "u", title: null, artwork: null, addedBy: "Pat" });
+    const guest = await connect("guest", "Guest");
+    await send(guest, { type: "channel:join", channelId: id });
+    handleClose("pat");
+    runSweep(Date.now() + DJ_GONE_MS + 1_000);
+    expect(channels.has(id)).toBe(true);
+
+    const anna = await connect("anna", "Anna", user("anna@example.com", "Anna"));
+    await send(anna, { type: "channel:join", channelId: id });
+    const state = last(anna, "channel:state");
+    expect(state.roles.isActiveDj).toBe(true);
+    expect(state).toMatchObject({ isPlaying: true, position: 42_000 });
+    expect(last(guest, "play").position).toBe(42_000);
+
+    await send(anna, { type: "queue:skip" }); // the borrower drives the queue
+    expect(anna.sent.filter((m: any) => m.type === "error")).toEqual([]);
   });
 
   test("admins can end any channel; others cannot", async () => {

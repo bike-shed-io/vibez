@@ -29,8 +29,8 @@ export type Channel = {
   activeDjEmail: string;
   activeDjName: string;
   startedAt: number;
-  lastPlaybackAt: number;
   activeDjGoneSince: number | null;
+  abandonedAt: number | null; // DJ stayed away past DJ_GONE_MS: the room lives on as "<name> – continued"
   members: Map<string, Member>; // connection id → member
   trackUrl: string | null;
   trackTitle: string | null;
@@ -73,7 +73,7 @@ export type Roles = {
 };
 
 export const DJ_GONE_MS = 2 * 60_000;
-export const IDLE_MS = 10 * 60_000;
+export const ABANDONED_MAX_MS = 7 * 24 * 60 * 60_000;
 const MAX_TRUSTED = 50;
 const MAX_EMAIL_LEN = 254;
 
@@ -107,6 +107,20 @@ function setActiveDj(ch: Channel, email: string, name: string) {
   ch.activeDjEmail = email;
   ch.activeDjName = name;
   ch.activeDjGoneSince = null;
+  ch.abandonedAt = null;
+}
+
+// Nothing advances the queue without a DJ's client, so an abandoned room lends its decks to the
+// longest-present signed-in member. The owner gets them back on return; trusted DJs via dj:take.
+function handOver(ch: Channel, now: number) {
+  const next = [...ch.members.values()].filter((m) => m.email).sort((a, b) => a.connectedAt - b.connectedAt)[0];
+  if (!next?.email) {
+    ch.activeDjGoneSince ??= now;
+    return;
+  }
+  const stillAbandoned = canTakeDecks(ch, next.email) ? null : ch.abandonedAt;
+  setActiveDj(ch, next.email, next.email === ch.ownerEmail ? ch.ownerName : next.name);
+  ch.abandonedAt = stillAbandoned;
 }
 
 function hasMember(ch: Channel, email: string): boolean {
@@ -162,8 +176,8 @@ export function startChannel(
     activeDjEmail: ownerEmail,
     activeDjName: ownerName,
     startedAt: now,
-    lastPlaybackAt: now,
     activeDjGoneSince: null,
+    abandonedAt: null,
     members: new Map(),
     trackUrl: null,
     trackTitle: null,
@@ -186,23 +200,32 @@ export function endChannel(id: string): Channel | undefined {
   return ch;
 }
 
-/** Returns true when the DJ state changed (away cleared or decks back to the owner). */
-export function addMember(ch: Channel, connId: string, member: Member): boolean {
+/** Returns true when the DJ state changed (away cleared, decks back to the owner, or lent to the joiner). */
+export function addMember(ch: Channel, connId: string, member: Member, now = member.connectedAt): boolean {
   const email = member.email ? normalizeEmail(member.email) : null;
   ch.members.set(connId, { ...member, email });
-  if (ch.activeDjGoneSince === null || !email) return false;
-  if (email === ch.activeDjEmail) {
-    ch.activeDjGoneSince = null;
-    return true;
-  }
-  if (email === ch.ownerEmail) {
+  if (!email) return false;
+  if (email === ch.ownerEmail && (ch.activeDjGoneSince !== null || ch.abandonedAt !== null)) {
     setActiveDj(ch, ch.ownerEmail, ch.ownerName);
     return true;
   }
-  return false;
+  if (ch.activeDjGoneSince === null) return false;
+  if (email === ch.activeDjEmail) {
+    ch.activeDjGoneSince = null;
+    if (canTakeDecks(ch, email)) ch.abandonedAt = null;
+    return true;
+  }
+  if (ch.abandonedAt === null) return false;
+  handOver(ch, now);
+  if (ch.trackUrl) {
+    // Nobody was driving: pick the track up where the last DJ's heartbeat left it.
+    ch.isPlaying = true;
+    ch.positionTimestamp = now;
+  }
+  return true;
 }
 
-/** Returns true when the DJ state changed (decks back to the owner, or DJ now away). */
+/** Returns true when the DJ state changed (decks back to the owner or lent on, or DJ now away). */
 export function removeMember(ch: Channel, connId: string, now: number): boolean {
   const member = ch.members.get(connId);
   ch.members.delete(connId);
@@ -211,7 +234,8 @@ export function removeMember(ch: Channel, connId: string, now: number): boolean 
     setActiveDj(ch, ch.ownerEmail, ch.ownerName);
     return true;
   }
-  ch.activeDjGoneSince = now;
+  if (ch.abandonedAt !== null) handOver(ch, now);
+  else ch.activeDjGoneSince = now;
   return true;
 }
 
@@ -272,7 +296,7 @@ export function channelInfo(ch: Channel): ChannelInfo {
     id: ch.id,
     ownerName: ch.ownerName,
     ownerPicture: ch.ownerPicture,
-    roomName: ch.roomName,
+    roomName: ch.abandonedAt === null ? ch.roomName : `${ch.roomName ?? ch.ownerName} – continued`,
     activeDjName: ch.activeDjName,
     djAway: ch.activeDjGoneSince !== null,
     queueTrustedOnly: ch.queueTrustedOnly,
@@ -296,24 +320,29 @@ export function directory(): DirectoryEntry[] {
     .map(directoryEntry);
 }
 
-export function sweepChannels(now: number): Array<{ channel: Channel; reason: EndReason }> {
+/** `ended` rooms are gone; `changed` rooms were just abandoned (new name, maybe a new DJ). */
+export function sweepChannels(now: number): { ended: Array<{ channel: Channel; reason: EndReason }>; changed: Channel[] } {
   const ended: Array<{ channel: Channel; reason: EndReason }> = [];
+  const changed: Channel[] = [];
   for (const ch of channels.values()) {
-    if (ch.isPlaying) ch.lastPlaybackAt = now;
-    if (ch.activeDjGoneSince !== null && now - ch.activeDjGoneSince >= DJ_GONE_MS) {
+    if (ch.abandonedAt === null) {
+      if (ch.activeDjGoneSince !== null && now - ch.activeDjGoneSince >= DJ_GONE_MS) {
+        ch.abandonedAt = now;
+        handOver(ch, now);
+        changed.push(ch);
+      }
+    } else if (now - ch.abandonedAt >= ABANDONED_MAX_MS || (ch.members.size === 0 && ch.queue.length === 0)) {
       ended.push({ channel: ch, reason: "dj-gone" });
-    } else if (!ch.isPlaying && now - ch.lastPlaybackAt >= IDLE_MS) {
-      ended.push({ channel: ch, reason: "idle" });
     }
   }
   for (const { channel } of ended) channels.delete(channel.id);
-  return ended;
+  return { ended, changed };
 }
 
 // --- Restart ---
 // A deploy restarts the server; rooms are written on shutdown and restored on boot. Connections
 // are not kept: listeners rejoin by themselves, and the DJ counts as away since the shutdown, so
-// the usual DJ_GONE_MS sweep ends a room whose DJ doesn't come back.
+// the usual DJ_GONE_MS sweep abandons a room whose DJ doesn't come back.
 
 type ChannelSnapshot = Omit<Channel, "members" | "trustedEmails"> & { trustedEmails: string[] };
 
@@ -332,6 +361,7 @@ export function restoreChannels(snapshot: ReturnType<typeof snapshotChannels>) {
       trustedEmails: new Set(ch.trustedEmails),
       members: new Map(),
       activeDjGoneSince: ch.activeDjGoneSince ?? snapshot.savedAt,
+      abandonedAt: ch.abandonedAt ?? null, // rooms saved before abandoned rooms lived on
       videoId: ch.videoId ?? null, // rooms saved before YouTube support
     });
   }
@@ -374,7 +404,6 @@ export function setTrack(
   ch.isPlaying = true;
   ch.position = 0;
   ch.positionTimestamp = now;
-  ch.lastPlaybackAt = now;
 }
 
 export function clearPlayback(ch: Channel, now = Date.now()) {

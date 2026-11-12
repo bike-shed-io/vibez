@@ -137,9 +137,14 @@ function broadcastQueue(ch: Channel) {
 function joinChannel(conn: Conn, ch: Channel) {
   leaveChannel(conn);
   conn.channelId = ch.id;
+  const driverless = ch.abandonedAt !== null && ch.activeDjGoneSince !== null;
   const djChanged = addMember(ch, conn.id, { name: conn.name, email: emailOf(conn), connectedAt: Date.now() });
   sendChannelState(conn, ch);
   if (djChanged) sendChannelUpdate(ch);
+  // Joining an abandoned room restarts its track: tell whoever was already waiting in it.
+  if (driverless && djChanged && ch.trackUrl) {
+    broadcastChannel(ch, { type: "play", position: ch.position, timestamp: ch.positionTimestamp }, conn.id);
+  }
   sendListeners(ch);
 }
 
@@ -162,7 +167,9 @@ function finishChannel(ch: Channel, reason: EndReason) {
 }
 
 export function runSweep(now = Date.now()) {
-  for (const { channel, reason } of sweepChannels(now)) finishChannel(channel, reason);
+  const { ended, changed } = sweepChannels(now);
+  for (const ch of changed) sendChannelUpdate(ch);
+  for (const { channel, reason } of ended) finishChannel(channel, reason);
 }
 
 // --- Playback ---
@@ -439,7 +446,6 @@ export async function handleMessage(id: string, raw: string | ArrayBuffer | Uint
       ch.isPlaying = true;
       ch.position = Number(msg.position ?? ch.position);
       ch.positionTimestamp = Date.now();
-      ch.lastPlaybackAt = ch.positionTimestamp;
       broadcastChannel(ch, { type: "play", position: ch.position, timestamp: ch.positionTimestamp }, conn.id);
       return scheduleDirectory();
 
