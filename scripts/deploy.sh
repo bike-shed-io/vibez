@@ -38,7 +38,7 @@ scp -i "$SSH_KEY" env/prod.env "$USER@$SERVER:~/deploy/prod.env"
 # 3. Build on server
 $SSH "$USER@$SERVER" bash -s <<'REMOTE'
   cd ~/source
-  podman build -t vibez:local -f Dockerfile .
+  podman build --pull --no-cache -t vibez:local -f Dockerfile .
 
   cd ~/deploy
   podman compose down --remove-orphans 2>/dev/null || true
