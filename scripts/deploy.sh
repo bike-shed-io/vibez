@@ -6,19 +6,23 @@ USER="vibez"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/deploy_vibez_ed25519}"
 if [[ ! -f "$SSH_KEY" ]]; then
   echo "SSH key not found locally, fetching from 1Password..."
-  op document get "SSH deploy_vibez_ed25519 (private)" --vault infra --out-file "$SSH_KEY"
+  ops document get "SSH deploy_vibez_ed25519 (private)" --vault infra --out-file "$SSH_KEY"
   chmod 600 "$SSH_KEY"
 fi
 SSH="ssh -i $SSH_KEY"
 
-# 0. Generate prod.env from 1Password
-echo "Injecting secrets from 1Password..."
-op inject -i env/prod.env.tpl -o env/prod.env -f
+HEALTH_URL="https://vibez.bike-shed.io/"
 
-SLACK_NOTIFICATIONS_OP_ACCOUNT="${SLACK_NOTIFICATIONS_OP_ACCOUNT:-enamco.1password.com}"
-SLACK_NOTIFICATIONS_OP_REF="op://Eng Admin/gz3fstsnolbqgvmqgfe6w72lau/naivtgjlnve3fxooq5dzstknvm"
-SLACK_NOTIFICATIONS_WEBHOOK_URL="$(OP_ACCOUNT="$SLACK_NOTIFICATIONS_OP_ACCOUNT" op read "$SLACK_NOTIFICATIONS_OP_REF")"
-printf '\nSLACK_NOTIFICATIONS_WEBHOOK_URL=%s\n' "$SLACK_NOTIFICATIONS_WEBHOOK_URL" >> env/prod.env
+# 0. prod.env from the infra vault (service account, no Touch ID); the local copy is the fallback
+echo "Fetching prod.env from 1Password..."
+ENV_TMP="$(mktemp)"
+if ops document get "vibez env/prod.env" --vault infra > "$ENV_TMP" 2>/dev/null && [[ -s "$ENV_TMP" ]]; then
+  mv "$ENV_TMP" env/prod.env
+else
+  rm -f "$ENV_TMP"
+  [[ -s env/prod.env ]] || { echo "No prod.env: 'ops' failed and there is no local copy. Not deploying." >&2; exit 1; }
+  echo "ops failed, deploying with the local env/prod.env"
+fi
 
 # 1. Sync source
 rsync -azP --delete -e "$SSH" \
@@ -37,8 +41,9 @@ scp -i "$SSH_KEY" env/prod.env "$USER@$SERVER:~/deploy/prod.env"
 
 # 3. Build on server
 $SSH "$USER@$SERVER" bash -s <<'REMOTE'
+  set -euo pipefail
   cd ~/source
-  podman build --pull --no-cache -t vibez:local -f Dockerfile .
+  podman build --pull=always --no-cache -t vibez:local -f Dockerfile .
 
   cd ~/deploy
   podman compose down --remove-orphans 2>/dev/null || true
@@ -50,3 +55,11 @@ $SSH "$USER@$SERVER" bash -s <<'REMOTE'
   echo "=== Deploy complete ==="
   podman compose ps
 REMOTE
+
+# 4. Fail the deploy when the site does not answer
+for _ in $(seq 1 12); do
+  if curl -sf -o /dev/null -m 5 "$HEALTH_URL"; then echo "Healthy: $HEALTH_URL"; exit 0; fi
+  sleep 5
+done
+echo "Site not answering after 60 s: $HEALTH_URL" >&2
+exit 1

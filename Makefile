@@ -9,7 +9,7 @@ deploy:
 	bash scripts/deploy.sh
 
 env:
-	op inject -i env/prod.env.tpl -o env/prod.env -f
+	ops document get "vibez env/prod.env" --vault infra > env/prod.env
 	@echo "env/prod.env written from 1Password"
 
 macos-project:
