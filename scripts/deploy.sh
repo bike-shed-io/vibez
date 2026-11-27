@@ -23,6 +23,10 @@ else
   [[ -s env/prod.env ]] || { echo "No prod.env: 'ops' failed and there is no local copy. Not deploying." >&2; exit 1; }
   echo "ops failed, deploying with the local env/prod.env"
 fi
+# A stale local copy once shipped without Google keys and broke sign-in.
+for key in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET; do
+  grep -qE "^$key=.+" env/prod.env || { echo "env/prod.env has no $key. Not deploying." >&2; exit 1; }
+done
 
 # 1. Sync source
 rsync -azP --delete -e "$SSH" \
