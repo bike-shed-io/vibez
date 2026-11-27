@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SERVER="188.245.49.145"
-USER="vibez"
+DEPLOY_USER="vibez" # not USER: ops reads $USER to find its keychain token
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/deploy_vibez_ed25519}"
 if [[ ! -f "$SSH_KEY" ]]; then
   echo "SSH key not found locally, fetching from 1Password..."
@@ -36,15 +36,15 @@ rsync -azP --delete -e "$SSH" \
   --exclude 'bun.lock' --exclude 'env/prod.env' \
   --exclude 'macos/VibezMac/VibezMac.xcodeproj' \
   --exclude '.claude/worktrees' \
-  . "$USER@$SERVER:~/source/"
+  . "$DEPLOY_USER@$SERVER:~/source/"
 
 # 2. Sync compose + env
-$SSH "$USER@$SERVER" "mkdir -p ~/deploy/.cache"
-scp -i "$SSH_KEY" docker-compose.prod.yml "$USER@$SERVER:~/deploy/docker-compose.yml"
-scp -i "$SSH_KEY" env/prod.env "$USER@$SERVER:~/deploy/prod.env"
+$SSH "$DEPLOY_USER@$SERVER" "mkdir -p ~/deploy/.cache"
+scp -i "$SSH_KEY" docker-compose.prod.yml "$DEPLOY_USER@$SERVER:~/deploy/docker-compose.yml"
+scp -i "$SSH_KEY" env/prod.env "$DEPLOY_USER@$SERVER:~/deploy/prod.env"
 
 # 3. Build on server
-$SSH "$USER@$SERVER" bash -s <<'REMOTE'
+$SSH "$DEPLOY_USER@$SERVER" bash -s <<'REMOTE'
   set -euo pipefail
   cd ~/source
   podman build --pull=always --no-cache -t vibez:local -f Dockerfile .
